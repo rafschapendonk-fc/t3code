@@ -1,6 +1,8 @@
 import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
 import { groupIconFallbacks } from "@t3tools/client-runtime/state/project-grouping";
+import { filterVisibleThreadListThreads } from "@t3tools/client-runtime/state/thread-list";
+import { effectiveSnoozed } from "@t3tools/client-runtime/state/thread-settled";
 import type { ScopedProjectRef } from "@t3tools/contracts";
 import { useNavigate } from "@tanstack/react-router";
 import * as Schema from "effect/Schema";
@@ -12,7 +14,7 @@ import { useLocalStorage } from "../hooks/useLocalStorage";
 import { useNowMinute } from "../hooks/useNowMinute";
 import { useSidebarProjectGroups } from "../hooks/useSidebarProjectGroups";
 import type { SidebarProjectSnapshot } from "../sidebarProjectGrouping";
-import { useQuietThreadShells } from "../state/entities";
+import { useDelegatedUnderParent, useQuietThreadShells } from "../state/entities";
 import { buildThreadRouteParams } from "../threadRoutes";
 import { useUiStateStore } from "../uiStateStore";
 import { ProjectFavicon } from "./ProjectFavicon";
@@ -22,8 +24,8 @@ import { FOLDER_DOT_CLASS_NAME, FOLDER_DOT_LABEL } from "./sidebar/SidebarProjec
 const CLOSED_PROJECT_TABS_KEY = "t3code:project-tabs:closed-at";
 const ClosedProjectTabs = Schema.Record(Schema.String, Schema.String);
 
-// A project you visited within this window has a tab, until you close it.
-const RECENT_VISIT_WINDOW_MS = 3 * 24 * 60 * 60 * 1000;
+// A project you sent a message in within this window has a tab, until you close it.
+const RECENT_WORK_WINDOW_MS = 3 * 24 * 60 * 60 * 1000;
 
 type ProjectDot = NonNullable<ReturnType<typeof resolveSidebarFolderDot>>;
 
@@ -46,6 +48,8 @@ interface ProjectTab {
   key: string;
   group: SidebarProjectSnapshot;
   dot: ProjectDot | null;
+  // Its status keeps it open, so closing it would do nothing.
+  sticky: boolean;
   target: VisitedThread | null;
 }
 
@@ -54,14 +58,22 @@ function threadRank(thread: VisitedThread): number {
   return dot === null ? 4 : DOT_PRIORITY[dot];
 }
 
+// When you last sent a message in the thread. `lastVisitedAt` is a read watermark (the thread's
+// last change when you saw it), not the time you opened it, so it cannot say what you work in.
+function lastWorkedAt(thread: VisitedThread): string {
+  return thread.latestUserAuthoredMessageAt ?? thread.latestUserMessageAt ?? "";
+}
+
 function pickTargetThread(threads: readonly VisitedThread[]): VisitedThread | null {
   let best: VisitedThread | null = null;
   let bestRank = Number.POSITIVE_INFINITY;
   for (const thread of threads) {
     const rank = threadRank(thread);
-    const recency = thread.lastVisitedAt ?? thread.updatedAt;
-    const bestRecency = best === null ? "" : (best.lastVisitedAt ?? best.updatedAt);
-    if (rank < bestRank || (rank === bestRank && recency > bestRecency)) {
+    const later =
+      best !== null &&
+      (lastWorkedAt(thread) > lastWorkedAt(best) ||
+        (lastWorkedAt(thread) === lastWorkedAt(best) && thread.updatedAt > best.updatedAt));
+    if (best === null || rank < bestRank || (rank === bestRank && later)) {
       best = thread;
       bestRank = rank;
     }
@@ -69,20 +81,11 @@ function pickTargetThread(threads: readonly VisitedThread[]): VisitedThread | nu
   return best;
 }
 
-function latestVisit(threads: readonly VisitedThread[]): string | null {
-  let latest: string | null = null;
-  for (const thread of threads) {
-    if (thread.lastVisitedAt && (latest === null || thread.lastVisitedAt > latest)) {
-      latest = thread.lastVisitedAt;
-    }
-  }
-  return latest;
-}
-
 /**
  * One tab per project you work in, with the same status dot as the sidebar folders. A project
- * you visited recently has a tab until you close it; a visit after that opens it again. A project
- * with a thread that needs you, failed or finished unread gets a tab even when you closed it.
+ * you sent a message in recently has a tab until you close it; a new message opens it again. A
+ * project with a thread that needs you, failed or finished unread gets a tab even when closed.
+ * Like the sidebar folders, only listed threads count: no subagents, settled or snoozed threads.
  */
 export function ProjectTabs(props: { activeProjectRef: ScopedProjectRef | null }) {
   const gt = useGT();
@@ -90,6 +93,7 @@ export function ProjectTabs(props: { activeProjectRef: ScopedProjectRef | null }
   const navigate = useNavigate();
   const groups = useSidebarProjectGroups();
   const threads = useQuietThreadShells();
+  const delegatedUnderParent = useDelegatedUnderParent();
   const localLastVisitedAtById = useUiStateStore((state) => state.threadLastVisitedAtById);
   const nowMinute = useNowMinute();
   const [closedAtByKey, setClosedAtByKey] = useLocalStorage(
@@ -97,9 +101,9 @@ export function ProjectTabs(props: { activeProjectRef: ScopedProjectRef | null }
     {} as Readonly<Record<string, string>>,
     ClosedProjectTabs,
   );
-  const recentCutoff = new Date(
-    Date.parse(`${nowMinute}:00Z`) - RECENT_VISIT_WINDOW_MS,
-  ).toISOString();
+  const nowMs = Date.parse(`${nowMinute}:00Z`);
+  const now = new Date(nowMs).toISOString();
+  const recentCutoff = new Date(nowMs - RECENT_WORK_WINDOW_MS).toISOString();
 
   const { activeProjectRef } = props;
   const activeKey =
@@ -114,8 +118,9 @@ export function ProjectTabs(props: { activeProjectRef: ScopedProjectRef | null }
         )?.projectKey ?? null);
 
   const threadsByProject = new Map<string, VisitedThread[]>();
-  for (const thread of threads) {
-    if (thread.archivedAt !== null || thread.deletedAt !== null) continue;
+  for (const thread of filterVisibleThreadListThreads(threads, { delegatedUnderParent })) {
+    if (thread.deletedAt !== null || thread.settledOverride === "settled") continue;
+    if (effectiveSnoozed(thread, { now })) continue;
     const projectRefKey = `${thread.environmentId}:${thread.projectId}`;
     const visited: VisitedThread = {
       ...thread,
@@ -136,14 +141,22 @@ export function ProjectTabs(props: { activeProjectRef: ScopedProjectRef | null }
       (ref) => threadsByProject.get(`${ref.environmentId}:${ref.projectId}`) ?? [],
     );
     const dot = groupThreads.length === 0 ? null : resolveSidebarFolderDot(groupThreads);
-    const visitedAt = latestVisit(groupThreads);
+    const workedAt = groupThreads.reduce(
+      (latest, thread) => (lastWorkedAt(thread) > latest ? lastWorkedAt(thread) : latest),
+      "",
+    );
     const closedAt = closedAtByKey[group.projectKey] ?? "";
+    const sticky = dot !== null && STICKY_DOTS.has(dot);
     const visible =
-      group.projectKey === activeKey ||
-      (visitedAt !== null && visitedAt > recentCutoff && visitedAt > closedAt) ||
-      (dot !== null && STICKY_DOTS.has(dot));
+      group.projectKey === activeKey || (workedAt > recentCutoff && workedAt > closedAt) || sticky;
     if (!visible) continue;
-    tabs.push({ key: group.projectKey, group, dot, target: pickTargetThread(groupThreads) });
+    tabs.push({
+      key: group.projectKey,
+      group,
+      dot,
+      sticky,
+      target: pickTargetThread(groupThreads),
+    });
   }
 
   // A fixed order keeps each tab where you last saw it; the sidebar order moves with activity.
@@ -207,12 +220,12 @@ export function ProjectTabs(props: { activeProjectRef: ScopedProjectRef | null }
                 </span>
               ) : null}
             </button>
-            {active ? null : (
+            {active || tab.sticky ? null : (
               <button
                 type="button"
                 aria-label={gt`Close ${{ project: tab.group.displayName }} tab`}
                 onClick={() => closeTab(tab.key)}
-                className="mr-1 hidden size-4 shrink-0 items-center justify-center rounded-sm text-muted-foreground outline-none group-hover/project-tab:flex hover:bg-accent hover:text-foreground focus-visible:flex focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                className="mr-1 flex size-4 shrink-0 items-center justify-center rounded-sm text-muted-foreground opacity-0 outline-none group-hover/project-tab:opacity-100 hover:bg-accent hover:text-foreground focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring pointer-coarse:opacity-100"
               >
                 <XIcon aria-hidden className="size-3" />
               </button>

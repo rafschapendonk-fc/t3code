@@ -3845,13 +3845,17 @@ export default function ChatView(props: ChatViewProps) {
       <div
         className={cn(
           "flex min-h-0 min-w-0 flex-col overflow-x-hidden",
+          // The project tab bar sits under the header; layout that spans the header spans it too.
+          "has-[[data-project-tabs]]:[--project-tabs-height:2.25rem]",
           rightPanelMaximized ? "w-0 flex-none" : "flex-1",
         )}
         data-chat-column-maximized-away={rightPanelMaximized ? "true" : "false"}
         data-chat-column
         style={
           {
-            "--chat-header-height": embedded ? "0px" : "var(--workspace-topbar-height)",
+            "--chat-header-height": embedded
+              ? "0px"
+              : "calc(var(--workspace-topbar-height) + var(--project-tabs-height, 0px))",
           } as CSSProperties
         }
         inert={rightPanelMaximized}
