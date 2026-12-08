@@ -39,6 +39,7 @@ const DOT_PRIORITY: Record<ProjectDot, number> = {
 
 // A project in one of these states gets a tab even after you closed it.
 const STICKY_DOTS: ReadonlySet<ProjectDot> = new Set(["attention", "failed", "unread"]);
+const DOTS_BY_PRIORITY: readonly ProjectDot[] = ["attention", "failed", "unread", "working"];
 
 type VisitedThread = Omit<EnvironmentThreadShell, "lastVisitedAt"> & {
   lastVisitedAt: string | undefined;
@@ -47,15 +48,31 @@ type VisitedThread = Omit<EnvironmentThreadShell, "lastVisitedAt"> & {
 interface ProjectTab {
   key: string;
   group: SidebarProjectSnapshot;
-  dot: ProjectDot | null;
+  // Every state a thread in the project is in, most urgent first, so a finished agent does not
+  // hide one that is still working.
+  dots: ProjectDot[];
   // Its status keeps it open, so closing it would do nothing.
   sticky: boolean;
   target: VisitedThread | null;
 }
 
-function threadRank(thread: VisitedThread): number {
+function threadDot(thread: VisitedThread): ProjectDot | null {
   const dot = resolveSidebarFolderDot([thread]);
+  // A run that waits on a thread it delegated to is still working; the sidebar row says Waiting.
+  if (dot === null && thread.runtime?.status === "running" && thread.blockedOnThreadWait === true) {
+    return "working";
+  }
+  return dot;
+}
+
+function threadRank(thread: VisitedThread): number {
+  const dot = threadDot(thread);
   return dot === null ? 4 : DOT_PRIORITY[dot];
+}
+
+function projectDots(threads: readonly VisitedThread[]): ProjectDot[] {
+  const present = new Set(threads.map(threadDot));
+  return DOTS_BY_PRIORITY.filter((dot) => present.has(dot));
 }
 
 // When you last sent a message in the thread. `lastVisitedAt` is a read watermark (the thread's
@@ -82,7 +99,7 @@ function pickTargetThread(threads: readonly VisitedThread[]): VisitedThread | nu
 }
 
 /**
- * One tab per project you work in, with the same status dot as the sidebar folders. A project
+ * One tab per project you work in, with a status dot per state its threads are in. A project
  * you sent a message in recently has a tab until you close it; a new message opens it again. A
  * project with a thread that needs you, failed or finished unread gets a tab even when closed.
  * Like the sidebar folders, only listed threads count: no subagents, settled or snoozed threads.
@@ -95,6 +112,7 @@ export function ProjectTabs(props: { activeProjectRef: ScopedProjectRef | null }
   const threads = useQuietThreadShells();
   const delegatedUnderParent = useDelegatedUnderParent();
   const localLastVisitedAtById = useUiStateStore((state) => state.threadLastVisitedAtById);
+  const setSidebarProjectScopeKeys = useUiStateStore((state) => state.setSidebarProjectScopeKeys);
   const nowMinute = useNowMinute();
   const [closedAtByKey, setClosedAtByKey] = useLocalStorage(
     CLOSED_PROJECT_TABS_KEY,
@@ -140,20 +158,20 @@ export function ProjectTabs(props: { activeProjectRef: ScopedProjectRef | null }
     const groupThreads = group.memberProjectRefs.flatMap(
       (ref) => threadsByProject.get(`${ref.environmentId}:${ref.projectId}`) ?? [],
     );
-    const dot = groupThreads.length === 0 ? null : resolveSidebarFolderDot(groupThreads);
+    const dots = projectDots(groupThreads);
     const workedAt = groupThreads.reduce(
       (latest, thread) => (lastWorkedAt(thread) > latest ? lastWorkedAt(thread) : latest),
       "",
     );
     const closedAt = closedAtByKey[group.projectKey] ?? "";
-    const sticky = dot !== null && STICKY_DOTS.has(dot);
+    const sticky = dots.some((dot) => STICKY_DOTS.has(dot));
     const visible =
       group.projectKey === activeKey || (workedAt > recentCutoff && workedAt > closedAt) || sticky;
     if (!visible) continue;
     tabs.push({
       key: group.projectKey,
       group,
-      dot,
+      dots,
       sticky,
       target: pickTargetThread(groupThreads),
     });
@@ -165,8 +183,10 @@ export function ProjectTabs(props: { activeProjectRef: ScopedProjectRef | null }
   // One tab switches nowhere; the bar shows from two projects on.
   if (tabs.length < 2) return null;
 
+  // A tab also filters the sidebar to its project, as picking it in the sidebar's project menu does.
   const openTab = (tab: ProjectTab) => {
     if (tab.target === null) return;
+    setSidebarProjectScopeKeys([tab.key]);
     void navigate({
       to: "/$environmentId/$threadId",
       params: buildThreadRouteParams(scopeThreadRef(tab.target.environmentId, tab.target.id)),
@@ -208,15 +228,20 @@ export function ProjectTabs(props: { activeProjectRef: ScopedProjectRef | null }
                 className="size-3.5 shrink-0"
               />
               <span className="min-w-0 truncate font-medium">{tab.group.displayName}</span>
-              {tab.dot ? (
-                <span
-                  className={cn(
-                    "size-1.5 shrink-0 rounded-full",
-                    FOLDER_DOT_CLASS_NAME[tab.dot],
-                    tab.dot === "working" && "motion-safe:animate-pulse",
-                  )}
-                >
-                  <span className="sr-only">{m(FOLDER_DOT_LABEL[tab.dot])}</span>
+              {tab.dots.length > 0 ? (
+                <span className="flex shrink-0 items-center gap-1">
+                  {tab.dots.map((dot) => (
+                    <span
+                      key={dot}
+                      className={cn(
+                        "size-1.5 rounded-full",
+                        FOLDER_DOT_CLASS_NAME[dot],
+                        dot === "working" && "motion-safe:animate-pulse",
+                      )}
+                    >
+                      <span className="sr-only">{m(FOLDER_DOT_LABEL[dot])}</span>
+                    </span>
+                  ))}
                 </span>
               ) : null}
             </button>
