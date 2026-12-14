@@ -205,9 +205,19 @@ export function ProjectTabs(props: { activeProjectRef: ScopedProjectRef | null }
     >
       {tabs.map((tab) => {
         const active = tab.key === activeKey;
+        const closable = !active && !tab.sticky;
         return (
           <div
             key={tab.key}
+            // Blocks the middle button's autoscroll and keeps focus where it was.
+            onMouseDown={(event) => {
+              if (event.button === 1) event.preventDefault();
+            }}
+            onAuxClick={(event) => {
+              if (event.button !== 1) return;
+              event.preventDefault();
+              if (closable) closeTab(tab.key);
+            }}
             className={cn(
               "group/project-tab flex h-7 max-w-56 shrink-0 items-center rounded-md text-xs",
               active
@@ -245,7 +255,7 @@ export function ProjectTabs(props: { activeProjectRef: ScopedProjectRef | null }
                 </span>
               ) : null}
             </button>
-            {active || tab.sticky ? null : (
+            {closable ? (
               <button
                 type="button"
                 aria-label={gt`Close ${{ project: tab.group.displayName }} tab`}
@@ -254,7 +264,7 @@ export function ProjectTabs(props: { activeProjectRef: ScopedProjectRef | null }
               >
                 <XIcon aria-hidden className="size-3" />
               </button>
-            )}
+            ) : null}
           </div>
         );
       })}
