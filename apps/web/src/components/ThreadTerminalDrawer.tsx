@@ -154,7 +154,9 @@ function readDrawerLayout(column: HTMLElement | null): Omit<DrawerLayout, "compo
   return {
     viewportHeight,
     chatColumnHeight: column.clientHeight,
-    headerHeight: column.querySelector<HTMLElement>("[data-chat-header]")?.offsetHeight ?? 0,
+    headerHeight:
+      (column.querySelector<HTMLElement>("[data-chat-header]")?.offsetHeight ?? 0) +
+      (column.querySelector<HTMLElement>("[data-project-tabs]")?.offsetHeight ?? 0),
   };
 }
 
